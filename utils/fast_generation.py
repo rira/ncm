@@ -1,4 +1,5 @@
 """Inference-only resize matrices and fixed-shape CUDA graph replay."""
+from contextlib import nullcontext
 import torch
 import torch.nn.functional as F
 
@@ -19,28 +20,36 @@ def enable_resize_matmuls(vq):
         raise ValueError("Resize matrices are for an eval-mode codec")
     if getattr(vq, '_fast_resize_enabled', False):
         return
-    device = vq.embeddings[0].weight.device
     length = int(vq.levels[-1])
     last = len(vq.levels) - 1
     original_up = vq._up_to_full
     original_next = vq.get_next_autoregressive_input
+    up_levels = {i: int(n) for i, n in enumerate(vq.levels[:-1]) if i > 0}
+    down_levels = {i: int(n) for i, n in enumerate(vq.levels) if i > 0}
+    matrix_cache = {}
 
-    def matrix(nin, nout, mode):
-        # CPU construction preserves the benchmark's interpolation coefficients.
-        basis = torch.eye(nin, dtype=torch.float32)[None]
-        return F.interpolate(basis, size=nout, mode=mode)[0].T.contiguous().to(device)
+    def get_matrix(nin, nout, mode, device, dtype):
+        key = (nin, nout, mode, device, dtype)
+        mat = matrix_cache.get(key)
+        if mat is None:
+            # CPU construction preserves the benchmark's interpolation coefficients.
+            basis = torch.eye(nin, dtype=torch.float32)[None]
+            mat = F.interpolate(basis, size=nout, mode=mode)[0].T.contiguous().to(device=device, dtype=dtype)
+            matrix_cache[key] = mat
+        return mat
 
-    up = {i: matrix(int(n), length, 'linear')
-          for i, n in enumerate(vq.levels[:-1]) if i > 0}
-    down = {i: matrix(length, int(n), 'area')
-            for i, n in enumerate(vq.levels) if i > 0}
+    def no_autocast(device):
+        if device.type == 'meta':
+            return nullcontext()
+        return torch.autocast(device_type=device.type, enabled=False)
 
     def up_to_full(q, level, target_length):
         # Preserve the learned first-level upsampler and its normalization.
-        if level == 0 or level not in up or target_length != length:
+        if level == 0 or level not in up_levels or target_length != length:
             return original_up(q, level, target_length)
-        with torch.autocast(device_type=q.device.type, enabled=False):
-            resized = up[level].to(q.dtype) @ q
+        with no_autocast(q.device):
+            mat = get_matrix(up_levels[level], length, 'linear', q.device, q.dtype)
+            resized = mat @ q
         if vq.learned_all_sampling:
             # Replace only interpolation, preserving the learned refinement.
             channels = resized.transpose(-1, -2)
@@ -52,8 +61,9 @@ def enable_resize_matmuls(vq):
             return original_next(level, z, q)
         z.add_(vq._apply_quant_resi(vq._up_to_full(q, level, length), level))
         # Preserve the interpolation input dtype even under BF16 autocast.
-        with torch.autocast(device_type=z.device.type, enabled=False):
-            return z, down[level + 1].to(z.dtype) @ z
+        with no_autocast(z.device):
+            mat = get_matrix(length, down_levels[level + 1], 'area', z.device, z.dtype)
+            return z, mat @ z
 
     vq._up_to_full = up_to_full
     vq.get_next_autoregressive_input = next_input

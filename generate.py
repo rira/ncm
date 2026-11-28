@@ -8,7 +8,7 @@ from pathlib import Path
 import shutil
 import sys
 
-from utils.inference import add_speed_args
+from utils.inference import add_soft_decision_args, add_speed_args
 
 
 def build_parser():
@@ -25,8 +25,20 @@ def build_parser():
     parser.add_argument('--top-k', type=int)
     parser.add_argument('--top-p', type=float)
     parser.add_argument('--cfg', type=float, help='classifier-free guidance scale')
+    add_soft_decision_args(parser)
     add_speed_args(parser)
     return parser
+
+
+def load_config(args):
+    from utils.sample_generation import load_generation_config
+
+    config, model_config = load_generation_config(args.config, args)
+    if args.soft_decisions is not None:
+        model_config.generation['soft_decisions'] = bool(args.soft_decisions)
+    if args.soft_temperature is not None:
+        model_config.generation['soft_temperature'] = float(args.soft_temperature)
+    return config, model_config
 
 
 def main():
@@ -35,10 +47,10 @@ def main():
     import torch
     from utils.generation import Generator
     from utils.sample_display import format_sample
-    from utils.sample_generation import load_generation_config, load_inputs, generate_samples
+    from utils.sample_generation import load_inputs, generate_samples
 
     try:
-        config, model_config = load_generation_config(args.config, args)
+        config, model_config = load_config(args)
         inputs = load_inputs(config, model_config)
         if not torch.cuda.is_available():
             raise ValueError('Generation requires a CUDA GPU')
