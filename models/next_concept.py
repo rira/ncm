@@ -479,18 +479,18 @@ class NextConceptTransformer(Transformer):
         for block in self.transformer.blocks:
             block.attn.kv_caching(enable)
 
-    def _kv_prefix(self, h, mask, rope):
+    def _kv_prefix(self, h, mask, rope, is_causal=False):
         """Encode a fixed prefix once; retain each layer's rotated keys/values."""
         kv = []
         for block in self.transformer.blocks:
-            h, layer_kv = block(h, attn_mask=mask, rope_cos_sin=rope, return_kv=True)
+            h, layer_kv = block(h, attn_mask=mask, rope_cos_sin=rope, return_kv=True, is_causal=is_causal)
             kv.append(layer_kv)
         return h, kv
 
-    def _kv_level(self, x, prefix_kv, mask, rope, hidx):
+    def _kv_level(self, x, prefix_kv, mask, rope, hidx, is_causal=False):
         """Decode only this level, without appending its changing K/V to the prefix."""
         for block, layer_kv in zip(self.transformer.blocks, prefix_kv):
-            x = block(x, attn_mask=mask, rope_cos_sin=rope, past_kv=layer_kv)
+            x = block(x, attn_mask=mask, rope_cos_sin=rope, past_kv=layer_kv, is_causal=is_causal)
         return self.lm_heads[hidx](self.transformer.ln_f(x))
 
     def _guided_logits(self, logits):
@@ -551,7 +551,7 @@ class NextConceptTransformer(Transformer):
             getattr(self, f'rope_sin_gen_{hidx}'),
         ) if self.use_rope else None
         for block in self.transformer.blocks:
-            x = block(x, attn_mask=gen_mask, rope_cos_sin=rope_k)
+            x = block(x, attn_mask=gen_mask, rope_cos_sin=rope_k, is_causal=False)
         x = self.transformer.ln_f(x)
         return self.lm_heads[hidx](x[:, P:, :])
 
@@ -700,14 +700,12 @@ class NextConceptTransformer(Transformer):
             assert self.predict_level0, "generate(idx=None) requires model.predict_level0 or query_level0"
             rope_p = (self.rope_cos_gen_0, self.rope_sin_gen_0) if self.use_rope else None
             h = prefix_emb
-            pfx_mask = torch.zeros(1, 1, P, P, device=dev)
-            if _pbias is not None:
-                pfx_mask = pfx_mask + _pbias
+            pfx_mask = _pbias
             if use_kv_cache:
-                h, prefix_kv = self._kv_prefix(h, pfx_mask, rope_p)
+                h, prefix_kv = self._kv_prefix(h, pfx_mask, rope_p, is_causal=False)
             else:
                 for block in self.transformer.blocks:
-                    h = block(h, attn_mask=pfx_mask, rope_cos_sin=rope_p)
+                    h = block(h, attn_mask=pfx_mask, rope_cos_sin=rope_p, is_causal=False)
             h = self.transformer.ln_f(h)
             l0_logits = self.lm_head_l0(self._level0_slice(h, _pm if self.prefix_pad_id is not None else None))
             if self._cfg is not None: self._cfg["level"] = 0
@@ -720,10 +718,7 @@ class NextConceptTransformer(Transformer):
         if use_kv_cache and prefix_kv is None:
             # The caller supplied level-zero codes, so build the prefix here.
             rope_p = (self.rope_cos_gen_0, self.rope_sin_gen_0) if self.use_rope else None
-            pfx_mask = torch.zeros(1, 1, P, P, device=prefix_emb.device)
-            if _pbias is not None:
-                pfx_mask = pfx_mask + _pbias
-            _, prefix_kv = self._kv_prefix(prefix_emb, pfx_mask, rope_p)
+            _, prefix_kv = self._kv_prefix(prefix_emb, _pbias, rope_p, is_causal=False)
 
         level_acum = self.levels[0] if self.query_level0 else 0
         for level_idx in range(len(self.levels)-1):
@@ -749,10 +744,8 @@ class NextConceptTransformer(Transformer):
             ) if self.use_rope else None
 
             if use_kv_cache:
-                lvl_mask = torch.zeros(1, 1, L_cur, P + L_cur, device=x.device)
-                if _pbias is not None:
-                    lvl_mask = lvl_mask + F.pad(_pbias, (0, L_cur))
-                logits = self._kv_level(x, prefix_kv, lvl_mask, rope_k, _hi)
+                lvl_mask = F.pad(_pbias, (0, L_cur)) if _pbias is not None else None
+                logits = self._kv_level(x, prefix_kv, lvl_mask, rope_k, _hi, is_causal=False)
                 idx_next = self._sample_level(logits, temperature, top_k, top_p)
             else:
                 logits = self._decode_level_logits(x, prefix_emb, level_idx, _pbias, hidx=_hi)
