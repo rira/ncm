@@ -609,7 +609,8 @@ class NextConceptTransformer(Transformer):
         if self.config.use_level_encoding:
             level_pos_embed = self.transformer.wle(self.lvl_1L)
         else:
-            level_pos_embed = torch.zeros(1, self.L - self.levels[0], self.config.n_embd, device=dev)
+            target_len = self.L if self.query_level0 else self.L - self.levels[0]
+            level_pos_embed = torch.zeros(1, target_len, self.config.n_embd, device=dev)
 
         if not self.use_rope:
             level_pos_embed = level_pos_embed + self.wpe(self.wp_1L)
