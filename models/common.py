@@ -85,7 +85,7 @@ class SelfAttention(nn.Module):
 
 
     def forward(self, x, attn_mask=None, rope_cos_sin=None, block_mask=None,
-                past_kv=None, return_kv=False):
+                past_kv=None, return_kv=False, is_causal: bool = True):
         """Explicit prefix K/V is request-local and never mutates the legacy cache."""
         B, T, C = x.size()
         q, k, v = self.c_attn(x).split([self.n_embd, self._kv_dim, self._kv_dim], dim=2)
@@ -114,6 +114,11 @@ class SelfAttention(nn.Module):
             q = apply_rotary_emb(q, cos, sin)
             k = apply_rotary_emb(k, cos, sin)
 
+        if q.dtype != v.dtype:
+            q = q.to(v.dtype)
+        if k.dtype != v.dtype:
+            k = k.to(v.dtype)
+
         new_kv = (k.contiguous(), v.contiguous()) if return_kv else None
         if previous is not None:
             k = torch.cat([previous[0], k], dim=2)
@@ -122,14 +127,12 @@ class SelfAttention(nn.Module):
             self.cached_k, self.cached_v = k, v
 
         if block_mask is not None:
-            # flex_attention is not autocast-aware, so align q/k to v's dtype by hand.
-            if q.dtype != v.dtype:
-                q = q.to(v.dtype)
-                k = k.to(v.dtype)
             y = _flex_attention(q, k, v, block_mask=block_mask)
         else:
-            # Causal only for multiple tokens with no explicit mask; a cached single token sees all.
-            use_causal = True if attn_mask is None and T > 1 else False
+            if attn_mask is not None and attn_mask.is_floating_point() and attn_mask.dtype != q.dtype:
+                attn_mask = attn_mask.to(q.dtype)
+            # Causal only for uncached multi-token passes with no explicit mask.
+            use_causal = bool(is_causal) and attn_mask is None and previous is None and T > 1
             y = torch.nn.functional.scaled_dot_product_attention(q, k, v, attn_mask=attn_mask, dropout_p=self.dropout if self.training else 0, is_causal=use_causal)
         y = y.transpose(1, 2).contiguous().view(B, T, C)
 
@@ -199,8 +202,8 @@ class Block(nn.Module):
         return h
 
     def forward(self, x, attn_mask=None, rope_cos_sin=None, block_mask=None,
-                past_kv=None, return_kv=False):
-        kv = dict(past_kv=past_kv, return_kv=return_kv)
+                past_kv=None, return_kv=False, is_causal: bool = True):
+        kv = dict(past_kv=past_kv, return_kv=return_kv, is_causal=is_causal)
         if self.parallel_block:
             n = self.ln_1(x)
             a = self.attn(n, attn_mask, rope_cos_sin=rope_cos_sin, block_mask=block_mask, **kv)
